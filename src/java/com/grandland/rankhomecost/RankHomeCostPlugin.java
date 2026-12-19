@@ -29,6 +29,7 @@ import java.lang.reflect.Method;
 import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -37,6 +38,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 public final class RankHomeCostPlugin extends JavaPlugin implements Listener, CommandExecutor, TabCompleter {
 
@@ -54,6 +56,14 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
     private final Map<UUID, PendingConfirm> pending = new ConcurrentHashMap<>();
     private final Set<UUID> backAllowed = ConcurrentHashMap.newKeySet();
     private final Map<UUID, Long> suppressBackArmUntil = new ConcurrentHashMap<>();
+
+    // Player teleport (/tpa, /tpahere) requester-pays settings and state
+    private boolean tpCostEnabled = true;
+    private long tpRequestTimeoutMs = 60_000L;
+    private long tpRefundTicks = 300L;
+    private record TpRequest(UUID requester, String requesterName, boolean here, long expiresAtMs) {}
+    private final Map<UUID, List<TpRequest>> tpRequests = new ConcurrentHashMap<>(); // keyed by target
+    private final Map<UUID, Long> lastTeleportMs = new ConcurrentHashMap<>();
 
     private record PendingConfirm(String normalizedCmd, double cost, long expiresAtMs) {}
     private record RankCostResult(String rankLabel, double cost) {}
@@ -90,6 +100,9 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
                 rankCosts.put(key.toLowerCase(Locale.ROOT), Math.max(0.0, sec.getDouble(key, defaultCost)));
             }
         }
+        tpCostEnabled = getConfig().getBoolean("player-teleport.enabled", true);
+        tpRequestTimeoutMs = Math.max(10, getConfig().getInt("player-teleport.request-timeout-seconds", 60)) * 1000L;
+        tpRefundTicks = Math.max(5, getConfig().getInt("player-teleport.refund-timeout-seconds", 15)) * 20L;
         oneTimeBack = getConfig().getBoolean("back-protection.one-time-use", true);
         blockBackAfterSpawn = getConfig().getBoolean("back-protection.block-after-spawn", true);
     }
@@ -204,6 +217,148 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
         return "";
     }
 
+    /** Returns {baseCommand, arg1, arg2...} with /cmi and cmi: prefixes stripped, or null. */
+    private String[] normalizeCommand(String raw) {
+        String t = raw.trim();
+        if (!t.startsWith("/")) return null;
+        String[] parts = t.substring(1).split("\\s+");
+        if (parts.length == 0 || parts[0].isEmpty()) return null;
+        String c = parts[0].toLowerCase(Locale.ROOT);
+        if (c.startsWith("cmi:")) c = c.substring(4);
+        int skip = 1;
+        if (c.equals("cmi") && parts.length >= 2) {
+            c = parts[1].toLowerCase(Locale.ROOT);
+            skip = 2;
+        }
+        String[] args = Arrays.copyOfRange(parts, Math.min(skip, parts.length), parts.length);
+        String[] out = new String[args.length + 1];
+        out[0] = c;
+        System.arraycopy(args, 0, out, 1, args.length);
+        return out;
+    }
+
+    /** Handles /tpa, /tpahere (record + pre-check), /tpaccept (charge requester), /tpdeny. Returns true if the event was consumed. */
+    private boolean handleTpCommand(PlayerCommandPreprocessEvent event, Player player, String raw) {
+        String[] n = normalizeCommand(raw);
+        if (n == null) return false;
+        String base = n[0];
+        boolean isHere = base.equals("tpahere");
+        boolean isTpa = base.equals("tpa") || base.equals("call");
+
+        if (isTpa || isHere) {
+            if (n.length < 2) return false;
+            if (!player.hasPermission(isHere ? "cmi.command.tpahere" : "cmi.command.tpa")) return false;
+            Player target = Bukkit.getPlayerExact(n[1]);
+            if (target == null || target.getUniqueId().equals(player.getUniqueId())) return false;
+            if (isBypassed(player)) return false;
+            Economy econ = getEconomy();
+            if (econ == null) return false;
+            RankCostResult res = resolveCost(player, getCmiUser(player));
+            double cost = res.cost();
+            if (cost <= 0.0) return false;
+            String fmt = MONEY_FMT.format(cost) + currencySymbol;
+            if (!econ.has(player, cost)) {
+                event.setCancelled(true);
+                player.sendMessage(ChatColor.RED + "Not enough money! A player teleport costs "
+                        + ChatColor.YELLOW + fmt + ChatColor.RED + " (" + res.rankLabel() + " rank).");
+                return true;
+            }
+            List<TpRequest> list = tpRequests.computeIfAbsent(target.getUniqueId(), k -> new CopyOnWriteArrayList<>());
+            list.removeIf(r -> r.requester().equals(player.getUniqueId()));
+            list.add(new TpRequest(player.getUniqueId(), player.getName(), isHere,
+                    System.currentTimeMillis() + tpRequestTimeoutMs));
+            player.sendMessage(ChatColor.GOLD + "[Teleport] " + ChatColor.GRAY + "You'll be charged "
+                    + ChatColor.YELLOW + fmt + ChatColor.GRAY + " only if " + ChatColor.WHITE + target.getName()
+                    + ChatColor.GRAY + " accepts.");
+            return false;
+        }
+
+        if (base.equals("tpdeny") || base.equals("tpno")) {
+            List<TpRequest> list = tpRequests.get(player.getUniqueId());
+            if (list != null && !list.isEmpty()) {
+                TpRequest pick = pickRequest(list, n);
+                if (pick != null) list.remove(pick);
+            }
+            return false;
+        }
+
+        if (base.equals("tpaccept") || base.equals("tpyes")) {
+            List<TpRequest> list = tpRequests.get(player.getUniqueId());
+            if (list == null) return false;
+            long now = System.currentTimeMillis();
+            list.removeIf(r -> r.expiresAtMs() < now);
+            if (list.isEmpty()) return false;
+            TpRequest req = pickRequest(list, n);
+            if (req == null) return false;
+            Player requester = Bukkit.getPlayer(req.requester());
+            if (requester == null || !requester.isOnline()) {
+                list.remove(req);
+                return false;
+            }
+            if (isBypassed(requester)) {
+                list.remove(req);
+                return false;
+            }
+            Economy econ = getEconomy();
+            if (econ == null) return false;
+            RankCostResult res = resolveCost(requester, getCmiUser(requester));
+            double cost = res.cost();
+            if (cost <= 0.0) {
+                list.remove(req);
+                return false;
+            }
+            String fmt = MONEY_FMT.format(cost) + currencySymbol;
+            if (!econ.has(requester, cost)) {
+                event.setCancelled(true);
+                list.remove(req);
+                requester.sendMessage(ChatColor.RED + "Teleport cancelled — you can't afford the "
+                        + ChatColor.YELLOW + fmt + ChatColor.RED + " fee.");
+                player.sendMessage(ChatColor.RED + req.requesterName() + " can't afford the teleport fee, so it was cancelled.");
+                return true;
+            }
+            EconomyResponse resp = econ.withdrawPlayer(requester, cost);
+            if (!resp.transactionSuccess()) {
+                event.setCancelled(true);
+                list.remove(req);
+                requester.sendMessage(ChatColor.RED + "Payment failed: " + resp.errorMessage);
+                return true;
+            }
+            list.remove(req);
+            requester.sendMessage(ChatColor.GOLD + "[Teleport] " + ChatColor.GRAY + "Charged "
+                    + ChatColor.YELLOW + fmt + ChatColor.GRAY + " (" + res.rankLabel() + " rank).");
+
+            UUID mover = req.here() ? player.getUniqueId() : requester.getUniqueId();
+            UUID payer = requester.getUniqueId();
+            long acceptedAt = now;
+            Bukkit.getScheduler().runTaskLater(this, () -> {
+                Long last = lastTeleportMs.get(mover);
+                if (last == null || last < acceptedAt) {
+                    Economy e2 = getEconomy();
+                    if (e2 != null) {
+                        e2.depositPlayer(Bukkit.getOfflinePlayer(payer), cost);
+                        Player p = Bukkit.getPlayer(payer);
+                        if (p != null) {
+                            p.sendMessage(ChatColor.GOLD + "[Teleport] " + ChatColor.GRAY
+                                    + "Teleport didn't happen — refunded " + ChatColor.YELLOW + fmt + ChatColor.GRAY + ".");
+                        }
+                    }
+                }
+            }, tpRefundTicks);
+            return false;
+        }
+        return false;
+    }
+
+    private TpRequest pickRequest(List<TpRequest> list, String[] normalizedArgs) {
+        if (normalizedArgs.length >= 2) {
+            for (int i = list.size() - 1; i >= 0; i--) {
+                if (list.get(i).requesterName().equalsIgnoreCase(normalizedArgs[1])) return list.get(i);
+            }
+            return null;
+        }
+        return list.isEmpty() ? null : list.get(list.size() - 1);
+    }
+
     private boolean isBackCommand(String rawMessage) {
         String trimmed = rawMessage.trim();
         if (!trimmed.startsWith("/")) return false;
@@ -244,6 +399,10 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
     public void onPlayerCommand(PlayerCommandPreprocessEvent event) {
         String rawMsg = event.getMessage().trim();
         Player player = event.getPlayer();
+
+        if (tpCostEnabled && handleTpCommand(event, player, rawMsg)) {
+            return;
+        }
 
         if (blockBackAfterSpawn && isSpawnCommand(rawMsg) && !isBypassed(player)) {
             UUID uuid = player.getUniqueId();
@@ -365,6 +524,7 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPlayerTeleport(PlayerTeleportEvent event) {
+        lastTeleportMs.put(event.getPlayer().getUniqueId(), System.currentTimeMillis());
         if (!oneTimeBack) {
             return;
         }
@@ -406,6 +566,11 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
         pending.remove(uuid);
         backAllowed.remove(uuid);
         suppressBackArmUntil.remove(uuid);
+        lastTeleportMs.remove(uuid);
+        tpRequests.remove(uuid);
+        for (List<TpRequest> l : tpRequests.values()) {
+            l.removeIf(r -> r.requester().equals(uuid));
+        }
     }
 
     @EventHandler
@@ -432,6 +597,9 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
         for (Map.Entry<String, Double> e : entries) {
             sender.sendMessage(ChatColor.GRAY + " • " + ChatColor.WHITE + capitalize(e.getKey())
                     + ChatColor.GRAY + ": " + ChatColor.YELLOW + MONEY_FMT.format(e.getValue()) + currencySymbol);
+        }
+        if (tpCostEnabled) {
+            sender.sendMessage(ChatColor.GRAY + "Player teleports (/tpa, /tpahere) cost the same — paid by the requester when accepted.");
         }
         if (sender instanceof Player player) {
             if (isBypassed(player)) {

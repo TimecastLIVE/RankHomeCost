@@ -1,4 +1,4 @@
-# RankHomeCost (v1.1.0)
+# RankHomeCost (v1.2.0)
 
 Lightweight, zero-NMS Paper companion plugin for **CMI** + **Vault** that scales `/home` teleport cost proportionally by player rank, with click-to-confirm chat prompts, free on-duty staff bypass, and one-time `/back` anti-bypass protection.
 
@@ -13,6 +13,13 @@ Lightweight, zero-NMS Paper companion plugin for **CMI** + **Vault** that scales
 | **Industrialist** | `⛃250.00` |
 | **Tycoon** | `⛃500.00` |
 | **On-Duty Staff** (`admin` / `moderator` or `rankhomecost.bypass`) | Free |
+
+## Player Teleports (`/tpa`, `/tpahere`)
+
+- Uses the **same rank ladder as `/home`** (Peasant `⛃5` → Tycoon `⛃500`).
+- **The player who sends the request pays**, and only **when the request is accepted** — declined, expired, or ignored requests are free.
+- Requests are cancelled up front if the sender can't afford the fee, and the fee is **refunded automatically** if the teleport doesn't actually happen (e.g. moved during warmup).
+- On-duty staff are free. Configure via `player-teleport:` in `config.yml`.
 
 ## `/back` Anti-Bypass Protection
 

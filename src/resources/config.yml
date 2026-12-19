@@ -14,6 +14,14 @@ ranks:
   citizen: 20.0
   peasant: 5.0
 
+player-teleport:
+  # /tpa and /tpahere use the same rank ladder as /home. The player who SENDS the request pays,
+  # but only when the request is accepted (declined/expired requests are free).
+  enabled: true
+  request-timeout-seconds: 60
+  # If the teleport doesn't actually happen within this many seconds after accept, the fee is refunded
+  refund-timeout-seconds: 15
+
 back-protection:
   # Allow /back only once per teleport (clears immediately on use to prevent /back <-> /back ping-ponging)
   one-time-use: true
