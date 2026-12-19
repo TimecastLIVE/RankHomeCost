@@ -1,8 +1,8 @@
 name: RankHomeCost
-version: 1.0.0
+version: 1.1.0
 main: com.grandland.rankhomecost.RankHomeCostPlugin
 api-version: '1.21'
-description: Scales CMI /home teleport cost proportionally by player rank with click-to-confirm prompts
+description: Scales CMI /home teleport cost by player rank and enforces one-time /back anti-bypass protection
 author: GrandLand
 softdepend:
   - Vault

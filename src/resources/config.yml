@@ -13,3 +13,9 @@ ranks:
   merchant: 50.0
   citizen: 20.0
   peasant: 5.0
+
+back-protection:
+  # Allow /back only once per teleport (clears immediately on use to prevent /back <-> /back ping-ponging)
+  one-time-use: true
+  # Prevent /spawn from saving a free /back location (closes /spawn -> walk away -> /back home loophole)
+  block-after-spawn: true

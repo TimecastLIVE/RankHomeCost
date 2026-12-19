@@ -8,6 +8,7 @@ import net.milkbowl.vault.economy.Economy;
 import net.milkbowl.vault.economy.EconomyResponse;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
+import org.bukkit.Location;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
@@ -20,6 +21,7 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerCommandPreprocessEvent;
 import org.bukkit.event.player.PlayerCommandSendEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.plugin.RegisteredServiceProvider;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -32,6 +34,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -45,8 +48,12 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
     private List<String> bypassGroups = new ArrayList<>();
     private double defaultCost = 5.0;
     private final LinkedHashMap<String, Double> rankCosts = new LinkedHashMap<>();
+    private boolean oneTimeBack = true;
+    private boolean blockBackAfterSpawn = true;
 
     private final Map<UUID, PendingConfirm> pending = new ConcurrentHashMap<>();
+    private final Set<UUID> backAllowed = ConcurrentHashMap.newKeySet();
+    private final Map<UUID, Long> suppressBackArmUntil = new ConcurrentHashMap<>();
 
     private record PendingConfirm(String normalizedCmd, double cost, long expiresAtMs) {}
     private record RankCostResult(String rankLabel, double cost) {}
@@ -83,6 +90,8 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
                 rankCosts.put(key.toLowerCase(Locale.ROOT), Math.max(0.0, sec.getDouble(key, defaultCost)));
             }
         }
+        oneTimeBack = getConfig().getBoolean("back-protection.one-time-use", true);
+        blockBackAfterSpawn = getConfig().getBoolean("back-protection.block-after-spawn", true);
     }
 
     private Economy getEconomy() {
@@ -195,15 +204,85 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
         return "";
     }
 
+    private boolean isBackCommand(String rawMessage) {
+        String trimmed = rawMessage.trim();
+        if (!trimmed.startsWith("/")) return false;
+        String[] parts = trimmed.substring(1).split("\\s+");
+        if (parts.length == 0) return false;
+        String cmd0 = parts[0].toLowerCase(Locale.ROOT);
+        if (cmd0.equals("back") || cmd0.equals("cback") || cmd0.equals("cmi:back") || cmd0.equals("cmi:cback")) {
+            return true;
+        }
+        return (cmd0.equals("cmi") || cmd0.equals("cmi:cmi")) && parts.length >= 2
+                && (parts[1].equalsIgnoreCase("back") || parts[1].equalsIgnoreCase("cback"));
+    }
+
+    private boolean isSpawnCommand(String rawMessage) {
+        String trimmed = rawMessage.trim();
+        if (!trimmed.startsWith("/")) return false;
+        String[] parts = trimmed.substring(1).split("\\s+");
+        if (parts.length == 0) return false;
+        String cmd0 = parts[0].toLowerCase(Locale.ROOT);
+        if (cmd0.equals("spawn") || cmd0.equals("cmi:spawn")) {
+            return true;
+        }
+        return (cmd0.equals("cmi") || cmd0.equals("cmi:cmi")) && parts.length >= 2
+                && parts[1].equalsIgnoreCase("spawn");
+    }
+
+    private void clearCmiBackLocation(Player player) {
+        Object cmiUser = getCmiUser(player);
+        if (cmiUser == null) return;
+        try {
+            Method m = cmiUser.getClass().getMethod("setLastTeleportLocation", Location.class);
+            m.invoke(cmiUser, new Object[]{null});
+        } catch (Throwable ignored) {
+        }
+    }
+
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onPlayerCommand(PlayerCommandPreprocessEvent event) {
         String rawMsg = event.getMessage().trim();
+        Player player = event.getPlayer();
+
+        if (blockBackAfterSpawn && isSpawnCommand(rawMsg) && !isBypassed(player)) {
+            UUID uuid = player.getUniqueId();
+            backAllowed.remove(uuid);
+            suppressBackArmUntil.put(uuid, System.currentTimeMillis() + 5_000L);
+            Bukkit.getScheduler().runTaskLater(this, () -> {
+                if (player.isOnline()) {
+                    clearCmiBackLocation(player);
+                }
+            }, 2L);
+            return;
+        }
+
+        if (oneTimeBack && isBackCommand(rawMsg) && !isBypassed(player)) {
+            if (!player.hasPermission("cmi.command.back")) {
+                return;
+            }
+            UUID uuid = player.getUniqueId();
+            if (!backAllowed.remove(uuid)) {
+                event.setCancelled(true);
+                player.sendMessage(ChatColor.RED + "No /back available! "
+                        + ChatColor.GRAY + "/back is one-time use per teleport"
+                        + (blockBackAfterSpawn ? " (and is not saved after /spawn)." : "."));
+                return;
+            }
+            suppressBackArmUntil.put(uuid, System.currentTimeMillis() + 5_000L);
+            Bukkit.getScheduler().runTaskLater(this, () -> {
+                if (player.isOnline()) {
+                    clearCmiBackLocation(player);
+                }
+            }, 2L);
+            return;
+        }
+
         String homeArg = parseHomeCommandArg(rawMsg);
         if (homeArg == null) {
             return;
         }
 
-        Player player = event.getPlayer();
         if (isBypassed(player)) {
             return;
         }
@@ -284,9 +363,49 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
         player.spigot().sendMessage(prompt);
     }
 
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPlayerTeleport(PlayerTeleportEvent event) {
+        if (!oneTimeBack) {
+            return;
+        }
+        PlayerTeleportEvent.TeleportCause cause = event.getCause();
+        if (cause != PlayerTeleportEvent.TeleportCause.COMMAND
+                && cause != PlayerTeleportEvent.TeleportCause.PLUGIN) {
+            return;
+        }
+        Location from = event.getFrom();
+        Location to = event.getTo();
+        if (to == null) {
+            return;
+        }
+        if (from.getWorld() != null && from.getWorld() == to.getWorld()
+                && from.distanceSquared(to) < 25.0) {
+            return;
+        }
+
+        Player player = event.getPlayer();
+        UUID uuid = player.getUniqueId();
+        Long suppressUntil = suppressBackArmUntil.get(uuid);
+        if (suppressUntil != null && System.currentTimeMillis() <= suppressUntil) {
+            suppressBackArmUntil.remove(uuid);
+            backAllowed.remove(uuid);
+            Bukkit.getScheduler().runTaskLater(this, () -> {
+                if (player.isOnline()) {
+                    clearCmiBackLocation(player);
+                }
+            }, 1L);
+            return;
+        }
+        suppressBackArmUntil.remove(uuid);
+        backAllowed.add(uuid);
+    }
+
     @EventHandler
     public void onPlayerQuit(PlayerQuitEvent event) {
-        pending.remove(event.getPlayer().getUniqueId());
+        UUID uuid = event.getPlayer().getUniqueId();
+        pending.remove(uuid);
+        backAllowed.remove(uuid);
+        suppressBackArmUntil.remove(uuid);
     }
 
     @EventHandler
