@@ -1,0 +1,338 @@
+package com.grandland.rankhomecost;
+
+import net.md_5.bungee.api.chat.ClickEvent;
+import net.md_5.bungee.api.chat.HoverEvent;
+import net.md_5.bungee.api.chat.TextComponent;
+import net.md_5.bungee.api.chat.hover.content.Text;
+import net.milkbowl.vault.economy.Economy;
+import net.milkbowl.vault.economy.EconomyResponse;
+import org.bukkit.Bukkit;
+import org.bukkit.ChatColor;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandExecutor;
+import org.bukkit.command.CommandSender;
+import org.bukkit.command.TabCompleter;
+import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.player.PlayerCommandPreprocessEvent;
+import org.bukkit.event.player.PlayerCommandSendEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.plugin.RegisteredServiceProvider;
+import org.bukkit.plugin.java.JavaPlugin;
+
+import java.lang.reflect.Method;
+import java.text.DecimalFormat;
+import java.text.DecimalFormatSymbols;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+
+public final class RankHomeCostPlugin extends JavaPlugin implements Listener, CommandExecutor, TabCompleter {
+
+    private static final DecimalFormat MONEY_FMT = new DecimalFormat("0.00", DecimalFormatSymbols.getInstance(Locale.US));
+
+    private String currencySymbol = "⛃";
+    private long confirmTimeoutMs = 15_000L;
+    private String bypassPermission = "rankhomecost.bypass";
+    private List<String> bypassGroups = new ArrayList<>();
+    private double defaultCost = 5.0;
+    private final LinkedHashMap<String, Double> rankCosts = new LinkedHashMap<>();
+
+    private final Map<UUID, PendingConfirm> pending = new ConcurrentHashMap<>();
+
+    private record PendingConfirm(String normalizedCmd, double cost, long expiresAtMs) {}
+    private record RankCostResult(String rankLabel, double cost) {}
+
+    @Override
+    public void onEnable() {
+        saveDefaultConfig();
+        loadSettings();
+        if (getCommand("homecost") != null) {
+            getCommand("homecost").setExecutor(this);
+            getCommand("homecost").setTabCompleter(this);
+        }
+        Bukkit.getPluginManager().registerEvents(this, this);
+        getLogger().info("RankHomeCost enabled with " + rankCosts.size() + " rank tiers.");
+    }
+
+    private void loadSettings() {
+        reloadConfig();
+        currencySymbol = getConfig().getString("currency-symbol", "⛃");
+        confirmTimeoutMs = Math.max(3, getConfig().getInt("confirm-timeout-seconds", 15)) * 1000L;
+        bypassPermission = getConfig().getString("bypass-permission", "rankhomecost.bypass");
+        bypassGroups = new ArrayList<>();
+        for (String g : getConfig().getStringList("bypass-groups")) {
+            if (g != null && !g.isBlank()) {
+                bypassGroups.add(g.trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        defaultCost = Math.max(0.0, getConfig().getDouble("default-cost", 5.0));
+
+        rankCosts.clear();
+        ConfigurationSection sec = getConfig().getConfigurationSection("ranks");
+        if (sec != null) {
+            for (String key : sec.getKeys(false)) {
+                rankCosts.put(key.toLowerCase(Locale.ROOT), Math.max(0.0, sec.getDouble(key, defaultCost)));
+            }
+        }
+    }
+
+    private Economy getEconomy() {
+        RegisteredServiceProvider<Economy> rsp = Bukkit.getServicesManager().getRegistration(Economy.class);
+        return rsp != null ? rsp.getProvider() : null;
+    }
+
+    private boolean isBypassed(Player player) {
+        if (bypassPermission != null && !bypassPermission.isBlank() && player.hasPermission(bypassPermission)) {
+            return true;
+        }
+        if (player.hasPermission("cmi.costbypass.home")) {
+            return true;
+        }
+        for (String group : bypassGroups) {
+            if (player.hasPermission("group." + group)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private Object getCmiUser(Player player) {
+        try {
+            Class<?> cmiCls = Class.forName("com.Zrips.CMI.CMI");
+            Method getInstance = cmiCls.getMethod("getInstance");
+            Object cmi = getInstance.invoke(null);
+            if (cmi == null) return null;
+            Object pm = cmi.getClass().getMethod("getPlayerManager").invoke(cmi);
+            if (pm == null) return null;
+            return pm.getClass().getMethod("getUser", Player.class).invoke(pm, player);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private String getCmiRankName(Object cmiUser) {
+        if (cmiUser == null) return null;
+        try {
+            Object rank = cmiUser.getClass().getMethod("getRank").invoke(cmiUser);
+            if (rank == null) return null;
+            Object name = rank.getClass().getMethod("getName").invoke(rank);
+            return name != null ? name.toString() : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, ?> getCmiHomes(Object cmiUser) {
+        if (cmiUser == null) return null;
+        try {
+            Object homes = cmiUser.getClass().getMethod("getHomes").invoke(cmiUser);
+            if (homes instanceof Map<?, ?> map) {
+                return (Map<String, ?>) map;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private RankCostResult resolveCost(Player player, Object cmiUser) {
+        String cmiRank = getCmiRankName(cmiUser);
+        if (cmiRank != null && !cmiRank.isBlank()) {
+            String key = cmiRank.toLowerCase(Locale.ROOT);
+            Double mapped = rankCosts.get(key);
+            if (mapped != null) {
+                return new RankCostResult(capitalize(key), mapped);
+            }
+        }
+        for (Map.Entry<String, Double> entry : rankCosts.entrySet()) {
+            if (player.hasPermission("group." + entry.getKey())) {
+                return new RankCostResult(capitalize(entry.getKey()), entry.getValue());
+            }
+        }
+        return new RankCostResult("Peasant", defaultCost);
+    }
+
+    private static String capitalize(String s) {
+        if (s == null || s.isEmpty()) return "";
+        return Character.toUpperCase(s.charAt(0)) + s.substring(1).toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * Parses /home, /cmi home, /cmi:home, or /cmi:cmi home.
+     * Returns null if not a home teleport command; otherwise returns the optional home name argument ("" if none).
+     */
+    private String parseHomeCommandArg(String rawMessage) {
+        String trimmed = rawMessage.trim();
+        if (!trimmed.startsWith("/")) return null;
+        String[] parts = trimmed.substring(1).split("\\s+");
+        if (parts.length == 0) return null;
+
+        String cmd0 = parts[0].toLowerCase(Locale.ROOT);
+        int argStart;
+        if (cmd0.equals("home") || cmd0.equals("cmi:home")) {
+            argStart = 1;
+        } else if ((cmd0.equals("cmi") || cmd0.equals("cmi:cmi")) && parts.length >= 2
+                && parts[1].equalsIgnoreCase("home")) {
+            argStart = 2;
+        } else {
+            return null;
+        }
+
+        for (int i = argStart; i < parts.length; i++) {
+            if (!parts[i].startsWith("-")) {
+                return parts[i];
+            }
+        }
+        return "";
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onPlayerCommand(PlayerCommandPreprocessEvent event) {
+        String rawMsg = event.getMessage().trim();
+        String homeArg = parseHomeCommandArg(rawMsg);
+        if (homeArg == null) {
+            return;
+        }
+
+        Player player = event.getPlayer();
+        if (isBypassed(player)) {
+            return;
+        }
+        if (!player.hasPermission("cmi.command.home")) {
+            return;
+        }
+
+        Economy econ = getEconomy();
+        if (econ == null) {
+            return;
+        }
+
+        Object cmiUser = getCmiUser(player);
+        Map<String, ?> homes = getCmiHomes(cmiUser);
+        if (homes != null) {
+            if (homes.isEmpty()) {
+                // Let CMI tell the player they have no home set without prompting or charging
+                return;
+            }
+            if (!homeArg.isEmpty()) {
+                boolean matched = false;
+                for (String key : homes.keySet()) {
+                    if (key != null && key.equalsIgnoreCase(homeArg)) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    // Let CMI handle unknown home / other-player argument without charging
+                    return;
+                }
+            }
+        }
+
+        RankCostResult resolved = resolveCost(player, cmiUser);
+        double cost = resolved.cost();
+        if (cost <= 0.0) {
+            return;
+        }
+
+        String formattedCost = MONEY_FMT.format(cost) + currencySymbol;
+        if (!econ.has(player, cost)) {
+            event.setCancelled(true);
+            pending.remove(player.getUniqueId());
+            player.sendMessage(ChatColor.RED + "Not enough money! Teleporting home costs "
+                    + ChatColor.YELLOW + formattedCost + ChatColor.RED + " (" + resolved.rankLabel() + " rank).");
+            return;
+        }
+
+        long now = System.currentTimeMillis();
+        String normCmd = rawMsg.toLowerCase(Locale.ROOT);
+        PendingConfirm existing = pending.get(player.getUniqueId());
+        if (existing != null && now <= existing.expiresAtMs()
+                && existing.normalizedCmd().equals(normCmd)
+                && Math.abs(existing.cost() - cost) < 0.001) {
+            pending.remove(player.getUniqueId());
+            EconomyResponse resp = econ.withdrawPlayer(player, cost);
+            if (!resp.transactionSuccess()) {
+                event.setCancelled(true);
+                player.sendMessage(ChatColor.RED + "Payment failed: " + resp.errorMessage);
+                return;
+            }
+            player.sendMessage(ChatColor.GOLD + "Charged " + ChatColor.YELLOW + formattedCost
+                    + ChatColor.GOLD + " for " + ChatColor.YELLOW + "/home" + ChatColor.GOLD + ".");
+            return;
+        }
+
+        event.setCancelled(true);
+        pending.put(player.getUniqueId(), new PendingConfirm(normCmd, cost, now + confirmTimeoutMs));
+
+        TextComponent prompt = new TextComponent(
+                ChatColor.GOLD + "This command cost is "
+                + ChatColor.YELLOW + formattedCost
+                + ChatColor.GOLD + " repeat it or click here to confirm");
+        prompt.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, rawMsg));
+        prompt.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, new Text(
+                ChatColor.YELLOW + "Click to teleport home for " + formattedCost + " (" + resolved.rankLabel() + " rank)")));
+        player.spigot().sendMessage(prompt);
+    }
+
+    @EventHandler
+    public void onPlayerQuit(PlayerQuitEvent event) {
+        pending.remove(event.getPlayer().getUniqueId());
+    }
+
+    @EventHandler
+    public void onCommandSend(PlayerCommandSendEvent event) {
+        event.getCommands().removeIf(cmd -> cmd.toLowerCase(Locale.ROOT).startsWith("rankhomecost:"));
+    }
+
+    @Override
+    public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        if (args.length > 0 && args[0].equalsIgnoreCase("reload")) {
+            if (!sender.hasPermission("rankhomecost.admin") && !sender.isOp()) {
+                sender.sendMessage(ChatColor.RED + "You do not have permission to reload RankHomeCost.");
+                return true;
+            }
+            loadSettings();
+            pending.clear();
+            sender.sendMessage(ChatColor.GREEN + "RankHomeCost configuration reloaded (" + rankCosts.size() + " ranks).");
+            return true;
+        }
+
+        sender.sendMessage(ChatColor.GOLD + "=== /home Teleport Cost by Rank ===");
+        List<Map.Entry<String, Double>> entries = new ArrayList<>(rankCosts.entrySet());
+        Collections.reverse(entries);
+        for (Map.Entry<String, Double> e : entries) {
+            sender.sendMessage(ChatColor.GRAY + " • " + ChatColor.WHITE + capitalize(e.getKey())
+                    + ChatColor.GRAY + ": " + ChatColor.YELLOW + MONEY_FMT.format(e.getValue()) + currencySymbol);
+        }
+        if (sender instanceof Player player) {
+            if (isBypassed(player)) {
+                sender.sendMessage(ChatColor.GREEN + "Your current /home cost: FREE (on-duty staff bypass)");
+            } else {
+                RankCostResult res = resolveCost(player, getCmiUser(player));
+                sender.sendMessage(ChatColor.AQUA + "Your current /home cost (" + res.rankLabel() + "): "
+                        + ChatColor.YELLOW + MONEY_FMT.format(res.cost()) + currencySymbol);
+            }
+        }
+        return true;
+    }
+
+    @Override
+    public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
+        if (args.length == 1 && (sender.hasPermission("rankhomecost.admin") || sender.isOp())) {
+            if ("reload".startsWith(args[0].toLowerCase(Locale.ROOT))) {
+                return List.of("reload");
+            }
+        }
+        return List.of();
+    }
+}

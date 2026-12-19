@@ -1,0 +1,15 @@
+currency-symbol: "⛃"
+confirm-timeout-seconds: 15
+bypass-permission: "rankhomecost.bypass"
+bypass-groups:
+  - admin
+  - moderator
+default-cost: 5.0
+# Checked in order if CMI rank lookup falls back to LuckPerms group permissions (highest tier first)
+ranks:
+  tycoon: 500.0
+  industrialist: 250.0
+  enchanter: 100.0
+  merchant: 50.0
+  citizen: 20.0
+  peasant: 5.0
