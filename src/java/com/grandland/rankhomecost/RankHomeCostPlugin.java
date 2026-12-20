@@ -52,6 +52,9 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
     private final LinkedHashMap<String, Double> rankCosts = new LinkedHashMap<>();
     private boolean oneTimeBack = true;
     private boolean blockBackAfterSpawn = true;
+    private boolean claimHomeDiscountEnabled = true;
+    private double claimHomeDiscountPercent = 15.0;
+    private boolean claimHomeDiscountRequirePaidUp = true;
 
     private final Map<UUID, PendingConfirm> pending = new ConcurrentHashMap<>();
     private final Set<UUID> backAllowed = ConcurrentHashMap.newKeySet();
@@ -105,6 +108,9 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
         tpRefundTicks = Math.max(5, getConfig().getInt("player-teleport.refund-timeout-seconds", 15)) * 20L;
         oneTimeBack = getConfig().getBoolean("back-protection.one-time-use", true);
         blockBackAfterSpawn = getConfig().getBoolean("back-protection.block-after-spawn", true);
+        claimHomeDiscountEnabled = getConfig().getBoolean("claim-home-discount.enabled", true);
+        claimHomeDiscountPercent = Math.max(0.0, Math.min(100.0, getConfig().getDouble("claim-home-discount.percent", 15.0)));
+        claimHomeDiscountRequirePaidUp = getConfig().getBoolean("claim-home-discount.require-paid-up", true);
     }
 
     private Economy getEconomy() {
@@ -164,6 +170,73 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
         } catch (Throwable ignored) {
         }
         return null;
+    }
+
+    private Location resolveHomeLocation(Map<String, ?> homes, String homeArg) {
+        if (homes == null || homes.isEmpty()) {
+            return null;
+        }
+        Object homeObj = null;
+        if (homeArg != null && !homeArg.isEmpty()) {
+            for (Map.Entry<String, ?> e : homes.entrySet()) {
+                if (e.getKey() != null && e.getKey().equalsIgnoreCase(homeArg)) {
+                    homeObj = e.getValue();
+                    break;
+                }
+            }
+        } else {
+            for (Map.Entry<String, ?> e : homes.entrySet()) {
+                if (e.getKey() != null && e.getKey().equalsIgnoreCase("home")) {
+                    homeObj = e.getValue();
+                    break;
+                }
+            }
+            if (homeObj == null) {
+                homeObj = homes.values().iterator().next();
+            }
+        }
+        if (homeObj == null) {
+            return null;
+        }
+        if (homeObj instanceof Location loc) {
+            return loc;
+        }
+        for (String methodName : new String[]{"getLoc", "getLocation", "getBukkitLoc"}) {
+            try {
+                Object res = homeObj.getClass().getMethod(methodName).invoke(homeObj);
+                if (res instanceof Location loc) {
+                    return loc;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private boolean qualifiesForClaimHomeDiscount(Player player, Location homeLoc) {
+        if (!claimHomeDiscountEnabled || claimHomeDiscountPercent <= 0.0 || homeLoc == null) {
+            return false;
+        }
+        if (!Bukkit.getPluginManager().isPluginEnabled("GriefDefender")) {
+            return false;
+        }
+        try {
+            return ClaimDiscountHelper.isOwnEligibleClaim(player, homeLoc, claimHomeDiscountRequirePaidUp);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private double applyClaimDiscount(double baseCost) {
+        double discounted = baseCost * (1.0 - claimHomeDiscountPercent / 100.0);
+        return Math.max(0.0, Math.round(discounted * 100.0) / 100.0);
+    }
+
+    private String formatDiscountPct() {
+        if (Math.abs(claimHomeDiscountPercent - Math.rint(claimHomeDiscountPercent)) < 0.001) {
+            return String.valueOf((int) Math.rint(claimHomeDiscountPercent));
+        }
+        return String.format(Locale.US, "%.1f", claimHomeDiscountPercent);
     }
 
     private RankCostResult resolveCost(Player player, Object cmiUser) {
@@ -477,17 +550,21 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
         }
 
         RankCostResult resolved = resolveCost(player, cmiUser);
-        double cost = resolved.cost();
+        Location homeLoc = resolveHomeLocation(homes, homeArg);
+        boolean discounted = qualifiesForClaimHomeDiscount(player, homeLoc);
+        double cost = discounted ? applyClaimDiscount(resolved.cost()) : resolved.cost();
         if (cost <= 0.0) {
             return;
         }
 
+        String discountTag = discounted ? " (" + formatDiscountPct() + "% landowner discount)" : "";
         String formattedCost = MONEY_FMT.format(cost) + currencySymbol;
         if (!econ.has(player, cost)) {
             event.setCancelled(true);
             pending.remove(player.getUniqueId());
             player.sendMessage(ChatColor.RED + "Not enough money! Teleporting home costs "
-                    + ChatColor.YELLOW + formattedCost + ChatColor.RED + " (" + resolved.rankLabel() + " rank).");
+                    + ChatColor.YELLOW + formattedCost + ChatColor.RED + " (" + resolved.rankLabel() + " rank"
+                    + (discounted ? ", " + formatDiscountPct() + "% landowner discount" : "") + ").");
             return;
         }
 
@@ -505,7 +582,8 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
                 return;
             }
             player.sendMessage(ChatColor.GOLD + "Charged " + ChatColor.YELLOW + formattedCost
-                    + ChatColor.GOLD + " for " + ChatColor.YELLOW + "/home" + ChatColor.GOLD + ".");
+                    + ChatColor.GOLD + " for " + ChatColor.YELLOW + "/home"
+                    + (discounted ? ChatColor.GREEN + discountTag : "") + ChatColor.GOLD + ".");
             return;
         }
 
@@ -515,10 +593,12 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
         TextComponent prompt = new TextComponent(
                 ChatColor.GOLD + "This command cost is "
                 + ChatColor.YELLOW + formattedCost
+                + (discounted ? ChatColor.GREEN + discountTag : "")
                 + ChatColor.GOLD + " repeat it or click here to confirm");
         prompt.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, rawMsg));
         prompt.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, new Text(
-                ChatColor.YELLOW + "Click to teleport home for " + formattedCost + " (" + resolved.rankLabel() + " rank)")));
+                ChatColor.YELLOW + "Click to teleport home for " + formattedCost + " (" + resolved.rankLabel() + " rank"
+                + (discounted ? ", " + formatDiscountPct() + "% landowner discount" : "") + ")")));
         player.spigot().sendMessage(prompt);
     }
 
@@ -598,16 +678,25 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
             sender.sendMessage(ChatColor.GRAY + " • " + ChatColor.WHITE + capitalize(e.getKey())
                     + ChatColor.GRAY + ": " + ChatColor.YELLOW + MONEY_FMT.format(e.getValue()) + currencySymbol);
         }
+        if (claimHomeDiscountEnabled && claimHomeDiscountPercent > 0.0) {
+            sender.sendMessage(ChatColor.GREEN + "Landowner perk: " + ChatColor.GRAY + "Homes inside your own paid-up claim get "
+                    + ChatColor.YELLOW + formatDiscountPct() + "% off" + ChatColor.GRAY + " /home.");
+        }
         if (tpCostEnabled) {
-            sender.sendMessage(ChatColor.GRAY + "Player teleports (/tpa, /tpahere) cost the same — paid by the requester when accepted.");
+            sender.sendMessage(ChatColor.GRAY + "Player teleports (/tpa, /tpahere) cost the same base fee — paid by the requester when accepted.");
         }
         if (sender instanceof Player player) {
             if (isBypassed(player)) {
                 sender.sendMessage(ChatColor.GREEN + "Your current /home cost: FREE (on-duty staff bypass)");
             } else {
-                RankCostResult res = resolveCost(player, getCmiUser(player));
+                Object cmiUser = getCmiUser(player);
+                RankCostResult res = resolveCost(player, cmiUser);
+                Location homeLoc = resolveHomeLocation(getCmiHomes(cmiUser), "");
+                boolean discounted = qualifiesForClaimHomeDiscount(player, homeLoc);
+                double finalCost = discounted ? applyClaimDiscount(res.cost()) : res.cost();
                 sender.sendMessage(ChatColor.AQUA + "Your current /home cost (" + res.rankLabel() + "): "
-                        + ChatColor.YELLOW + MONEY_FMT.format(res.cost()) + currencySymbol);
+                        + ChatColor.YELLOW + MONEY_FMT.format(finalCost) + currencySymbol
+                        + (discounted ? ChatColor.GREEN + " (" + formatDiscountPct() + "% landowner discount active)" : ""));
             }
         }
         return true;

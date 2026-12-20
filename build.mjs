@@ -15,15 +15,18 @@ const libs = fs.readdirSync(libsDir)
   .filter((f) => f.endsWith('.jar'))
   .map((f) => path.join(libsDir, f))
   .join(path.delimiter);
-const srcFile = path.join(__dirname, 'src', 'java', 'com', 'grandland', 'rankhomecost', 'RankHomeCostPlugin.java');
+const srcDir = path.join(__dirname, 'src', 'java', 'com', 'grandland', 'rankhomecost');
+const srcFiles = fs.readdirSync(srcDir)
+  .filter((f) => f.endsWith('.java'))
+  .map((f) => path.join(srcDir, f));
 
-console.log('Compiling RankHomeCostPlugin.java...');
+console.log('Compiling', srcFiles.map((f) => path.basename(f)).join(', '), '...');
 execFileSync('javac', [
   '--release', '17',
   '-encoding', 'UTF-8',
   '-cp', libs,
   '-d', buildDir,
-  srcFile,
+  ...srcFiles,
 ], { stdio: 'inherit' });
 
 for (const file of fs.readdirSync(path.join(__dirname, 'src', 'resources'))) {
@@ -33,7 +36,11 @@ for (const file of fs.readdirSync(path.join(__dirname, 'src', 'resources'))) {
   );
 }
 
-const outJar = path.join(distDir, 'RankHomeCost-1.2.0.jar');
+const pluginYml = fs.readFileSync(path.join(__dirname, 'src', 'resources', 'plugin.yml'), 'utf8');
+const versionMatch = pluginYml.match(/^version:\s*['"]?([^'"\r\n]+)['"]?/m);
+const version = versionMatch ? versionMatch[1].trim() : '1.0.0';
+
+const outJar = path.join(distDir, `RankHomeCost-${version}.jar`);
 console.log('Packaging', outJar);
 execFileSync('jar', ['cf', outJar, '-C', buildDir, '.'], { stdio: 'inherit' });
 console.log('Built:', outJar, `(${fs.statSync(outJar).size} bytes)`);

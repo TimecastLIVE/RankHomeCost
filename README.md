@@ -1,4 +1,4 @@
-# RankHomeCost (v1.2.0)
+# RankHomeCost (v1.3.0)
 
 Lightweight, zero-NMS Paper companion plugin for **CMI** + **Vault** that scales `/home` teleport cost proportionally by player rank, with click-to-confirm chat prompts, free on-duty staff bypass, and one-time `/back` anti-bypass protection.
 
@@ -13,6 +13,12 @@ Lightweight, zero-NMS Paper companion plugin for **CMI** + **Vault** that scales
 | **Industrialist** | `⛃250.00` |
 | **Tycoon** | `⛃500.00` |
 | **On-Duty Staff** (`admin` / `moderator` or `rankhomecost.bypass`) | Free |
+
+## Landowner `/home` Discount (15% Off)
+
+- Players whose `/home` destination is inside their **own active, paid-up GriefDefender claim** receive **15% off** `/home` fees (`Peasant ⛃4.25` → `Tycoon ⛃425.00`).
+- **Owner-only & paid-up:** Pauses immediately if the claim has any unpaid property tax debt or is frozen.
+- Applies only to `/home` (not `/tpa` or `/tpahere`). Configure via `claim-home-discount:` in `config.yml`.
 
 ## Player Teleports (`/tpa`, `/tpahere`)
 

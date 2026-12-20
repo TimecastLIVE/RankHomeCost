@@ -27,3 +27,10 @@ back-protection:
   one-time-use: true
   # Prevent /spawn from saving a free /back location (closes /spawn -> walk away -> /back home loophole)
   block-after-spawn: true
+
+claim-home-discount:
+  # Discount on /home when the destination home is inside your own active claim (does not apply to /tpa)
+  enabled: true
+  percent: 15.0
+  # Pause the discount immediately if the claim has any unpaid tax debt (or is frozen)
+  require-paid-up: true
