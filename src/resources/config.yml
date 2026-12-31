@@ -34,3 +34,13 @@ claim-home-discount:
   percent: 15.0
   # Pause the discount immediately if the claim has any unpaid tax debt (or is frozen)
   require-paid-up: true
+
+combat-teleport-lock:
+  # Block all teleport commands (/home, /spawn, /warp, /back, /tpa, /tpahere, /tpaccept, /resource, /quarry)
+  # for 60 seconds after being hit by another player (melee, projectile, or tamed pet)
+  pvp-enabled: true
+  pvp-cooldown-seconds: 60
+  tag-attacker: true
+  # Block teleport commands while any living mob within this radius is actively targeting/aggro'd on you
+  mob-aggro-enabled: true
+  mob-aggro-radius: 24.0
