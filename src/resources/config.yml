@@ -41,6 +41,6 @@ combat-teleport-lock:
   pvp-enabled: true
   pvp-cooldown-seconds: 60
   tag-attacker: true
-  # Block teleport commands while any living mob within this radius is actively targeting/aggro'd on you
-  mob-aggro-enabled: true
-  mob-aggro-radius: 24.0
+  # Block teleport commands for 15 seconds after being hit by a mob (melee, projectile, or explosion)
+  mob-hit-enabled: true
+  mob-hit-cooldown-seconds: 15

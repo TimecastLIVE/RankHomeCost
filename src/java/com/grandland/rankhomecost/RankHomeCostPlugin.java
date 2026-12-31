@@ -64,9 +64,10 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
     private boolean pvpLockEnabled = true;
     private long pvpLockMs = 60_000L;
     private boolean pvpTagAttacker = true;
-    private boolean mobAggroLockEnabled = true;
-    private double mobAggroRadius = 24.0;
+    private boolean mobHitLockEnabled = true;
+    private long mobHitLockMs = 15_000L;
     private final Map<UUID, Long> pvpTaggedUntil = new ConcurrentHashMap<>();
+    private final Map<UUID, Long> mobTaggedUntil = new ConcurrentHashMap<>();
 
     private final Map<UUID, PendingConfirm> pending = new ConcurrentHashMap<>();
     private final Set<UUID> backAllowed = ConcurrentHashMap.newKeySet();
@@ -126,8 +127,8 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
         pvpLockEnabled = getConfig().getBoolean("combat-teleport-lock.pvp-enabled", true);
         pvpLockMs = Math.max(0, getConfig().getInt("combat-teleport-lock.pvp-cooldown-seconds", 60)) * 1000L;
         pvpTagAttacker = getConfig().getBoolean("combat-teleport-lock.tag-attacker", true);
-        mobAggroLockEnabled = getConfig().getBoolean("combat-teleport-lock.mob-aggro-enabled", true);
-        mobAggroRadius = Math.max(1.0, getConfig().getDouble("combat-teleport-lock.mob-aggro-radius", 24.0));
+        mobHitLockEnabled = getConfig().getBoolean("combat-teleport-lock.mob-hit-enabled", true);
+        mobHitLockMs = Math.max(0, getConfig().getInt("combat-teleport-lock.mob-hit-cooldown-seconds", 15)) * 1000L;
     }
 
     private Economy getEconomy() {
@@ -498,28 +499,46 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
         return null;
     }
 
+    private Mob resolveMobAttacker(Entity damager) {
+        if (damager instanceof Mob mob) {
+            return mob;
+        }
+        if (damager instanceof Projectile proj && proj.getShooter() instanceof Mob mob) {
+            return mob;
+        }
+        return null;
+    }
+
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onEntityDamageByEntity(EntityDamageByEntityEvent event) {
-        if (!pvpLockEnabled || pvpLockMs <= 0L || event.getFinalDamage() <= 0.0) {
+        if (event.getFinalDamage() <= 0.0) {
             return;
         }
         if (!(event.getEntity() instanceof Player victim)) {
             return;
         }
+        long now = System.currentTimeMillis();
         Player attacker = resolvePlayerAttacker(event.getDamager());
-        if (attacker == null || attacker.getUniqueId().equals(victim.getUniqueId())) {
+        if (attacker != null && !attacker.getUniqueId().equals(victim.getUniqueId())) {
+            if (pvpLockEnabled && pvpLockMs > 0L) {
+                long until = now + pvpLockMs;
+                pvpTaggedUntil.put(victim.getUniqueId(), until);
+                if (pvpTagAttacker) {
+                    pvpTaggedUntil.put(attacker.getUniqueId(), until);
+                }
+            }
             return;
         }
-        long until = System.currentTimeMillis() + pvpLockMs;
-        pvpTaggedUntil.put(victim.getUniqueId(), until);
-        if (pvpTagAttacker) {
-            pvpTaggedUntil.put(attacker.getUniqueId(), until);
+        if (mobHitLockEnabled && mobHitLockMs > 0L && resolveMobAttacker(event.getDamager()) != null) {
+            mobTaggedUntil.put(victim.getUniqueId(), now + mobHitLockMs);
         }
     }
 
     @EventHandler
     public void onPlayerDeath(PlayerDeathEvent event) {
-        pvpTaggedUntil.remove(event.getEntity().getUniqueId());
+        UUID uid = event.getEntity().getUniqueId();
+        pvpTaggedUntil.remove(uid);
+        mobTaggedUntil.remove(uid);
     }
 
     private boolean isTeleportCommand(String rawMsg) {
@@ -536,32 +555,12 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
         };
     }
 
-    private Mob findAggroMob(Player player) {
-        for (Entity e : player.getNearbyEntities(mobAggroRadius, mobAggroRadius, mobAggroRadius)) {
-            if (e instanceof Mob mob && !mob.isDead() && mob.isValid() && player.equals(mob.getTarget())) {
-                return mob;
-            }
-        }
-        return null;
-    }
-
-    private static String formatMobName(Mob mob) {
-        String raw = mob.getType().name().toLowerCase(Locale.ROOT).replace('_', ' ');
-        StringBuilder sb = new StringBuilder();
-        for (String part : raw.split(" ")) {
-            if (part.isEmpty()) continue;
-            if (sb.length() > 0) sb.append(' ');
-            sb.append(Character.toUpperCase(part.charAt(0))).append(part.substring(1));
-        }
-        return sb.length() > 0 ? sb.toString() : "Mob";
-    }
-
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onPlayerCommand(PlayerCommandPreprocessEvent event) {
         String rawMsg = event.getMessage().trim();
         Player player = event.getPlayer();
 
-        // Combat & mob-aggro teleport lock runs BEFORE any fee prompt or charge
+        // Combat & hit-by-mob teleport lock runs BEFORE any fee prompt or charge
         if (isTeleportCommand(rawMsg) && !isBypassed(player)) {
             if (pvpLockEnabled) {
                 Long until = pvpTaggedUntil.get(player.getUniqueId());
@@ -577,14 +576,18 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
                     pvpTaggedUntil.remove(player.getUniqueId(), until);
                 }
             }
-            if (mobAggroLockEnabled) {
-                Mob aggro = findAggroMob(player);
-                if (aggro != null) {
-                    event.setCancelled(true);
-                    player.sendMessage(ChatColor.RED + "You can't teleport while a "
-                            + ChatColor.YELLOW + formatMobName(aggro) + ChatColor.RED
-                            + " is targeting you! " + ChatColor.GRAY + "Defeat it or escape first.");
-                    return;
+            if (mobHitLockEnabled) {
+                Long until = mobTaggedUntil.get(player.getUniqueId());
+                if (until != null) {
+                    long remMs = until - System.currentTimeMillis();
+                    if (remMs > 0L) {
+                        long remSec = (remMs + 999L) / 1000L;
+                        event.setCancelled(true);
+                        player.sendMessage(ChatColor.RED + "You were recently hit by a mob! Wait "
+                                + ChatColor.YELLOW + remSec + "s " + ChatColor.RED + "before teleporting.");
+                        return;
+                    }
+                    mobTaggedUntil.remove(player.getUniqueId(), until);
                 }
             }
         }
