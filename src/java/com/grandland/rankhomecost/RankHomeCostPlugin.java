@@ -562,6 +562,46 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
         };
     }
 
+    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
+    public void onUtilityCommandPre(PlayerCommandPreprocessEvent event) {
+        String[] n = normalizeCommand(event.getMessage());
+        if (n == null || n.length == 0) {
+            return;
+        }
+        String base = n[0];
+        String src;
+        String label;
+        switch (base) {
+            case "echest", "enderchest", "ender", "ec" -> {
+                src = "echest";
+                label = "/echest";
+            }
+            case "craft", "wb", "workbench" -> {
+                src = "utility";
+                label = "/craft";
+            }
+            default -> {
+                return;
+            }
+        }
+        Economy econ = getEconomy();
+        if (econ == null) {
+            return;
+        }
+        Player player = event.getPlayer();
+        double beforeBal = econ.getBalance(player);
+        Bukkit.getScheduler().runTaskLater(this, () -> {
+            if (!player.isOnline()) {
+                return;
+            }
+            double charged = Math.round((beforeBal - econ.getBalance(player)) * 100.0) / 100.0;
+            if (charged >= 0.5 && charged <= 500.0) {
+                recordActivityReport(player.getUniqueId(), player.getName(), src, "fee",
+                        "State Utilities", label, 1, -charged, charged, charged, "CMI utility command fee");
+            }
+        }, 2L);
+    }
+
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onPlayerCommand(PlayerCommandPreprocessEvent event) {
         String rawMsg = event.getMessage().trim();
