@@ -35,6 +35,22 @@ claim-home-discount:
   # Pause the discount immediately if the claim has any unpaid tax debt (or is frozen)
   require-paid-up: true
 
+cross-dimension-home:
+  # Extra multiplier on /home when teleporting back from another dimension/world
+  # (Lobby -> home is exempt so returning from /warp lobby stays at normal price).
+  # Stacks with the landowner claim discount (discount is applied after the multiplier).
+  enabled: true
+  # Player's current world names that never trigger a cross-dimension surcharge
+  exempt-from-worlds:
+    - Lobby
+  # Multiplier by the player's current world environment when home is in a different world
+  environment-multipliers:
+    NETHER: 2.0
+    THE_END: 3.0
+    NORMAL: 2.0
+  # Optional per-world-name overrides (highest priority, lowercase match)
+  world-multipliers: {}
+
 combat-teleport-lock:
   # Block all teleport commands (/home, /spawn, /warp, /back, /tpa, /tpahere, /tpaccept, /resource, /quarry)
   # for 60 seconds after being hit by another player (melee, projectile, or tamed pet)

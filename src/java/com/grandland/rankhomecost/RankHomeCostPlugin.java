@@ -61,6 +61,10 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
     private boolean claimHomeDiscountEnabled = true;
     private double claimHomeDiscountPercent = 15.0;
     private boolean claimHomeDiscountRequirePaidUp = true;
+    private boolean crossDimEnabled = true;
+    private final Set<String> crossDimExemptFromWorlds = ConcurrentHashMap.newKeySet();
+    private final Map<org.bukkit.World.Environment, Double> crossDimEnvMultipliers = new ConcurrentHashMap<>();
+    private final Map<String, Double> crossDimWorldMultipliers = new ConcurrentHashMap<>();
     private boolean pvpLockEnabled = true;
     private long pvpLockMs = 60_000L;
     private boolean pvpTagAttacker = true;
@@ -124,6 +128,37 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
         claimHomeDiscountEnabled = getConfig().getBoolean("claim-home-discount.enabled", true);
         claimHomeDiscountPercent = Math.max(0.0, Math.min(100.0, getConfig().getDouble("claim-home-discount.percent", 15.0)));
         claimHomeDiscountRequirePaidUp = getConfig().getBoolean("claim-home-discount.require-paid-up", true);
+        crossDimEnabled = getConfig().getBoolean("cross-dimension-home.enabled", true);
+        crossDimExemptFromWorlds.clear();
+        for (String w : getConfig().getStringList("cross-dimension-home.exempt-from-worlds")) {
+            if (w != null && !w.isBlank()) {
+                crossDimExemptFromWorlds.add(w.trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        crossDimEnvMultipliers.clear();
+        ConfigurationSection envSec = getConfig().getConfigurationSection("cross-dimension-home.environment-multipliers");
+        if (envSec != null) {
+            for (String key : envSec.getKeys(false)) {
+                try {
+                    org.bukkit.World.Environment env = org.bukkit.World.Environment.valueOf(key.trim().toUpperCase(Locale.ROOT));
+                    crossDimEnvMultipliers.put(env, Math.max(1.0, envSec.getDouble(key, 1.0)));
+                } catch (IllegalArgumentException ignored) {
+                }
+            }
+        } else {
+            crossDimEnvMultipliers.put(org.bukkit.World.Environment.NETHER, 2.0);
+            crossDimEnvMultipliers.put(org.bukkit.World.Environment.THE_END, 3.0);
+            crossDimEnvMultipliers.put(org.bukkit.World.Environment.NORMAL, 2.0);
+        }
+        crossDimWorldMultipliers.clear();
+        ConfigurationSection worldSec = getConfig().getConfigurationSection("cross-dimension-home.world-multipliers");
+        if (worldSec != null) {
+            for (String key : worldSec.getKeys(false)) {
+                if (key != null && !key.isBlank()) {
+                    crossDimWorldMultipliers.put(key.trim().toLowerCase(Locale.ROOT), Math.max(1.0, worldSec.getDouble(key, 1.0)));
+                }
+            }
+        }
         pvpLockEnabled = getConfig().getBoolean("combat-teleport-lock.pvp-enabled", true);
         pvpLockMs = Math.max(0, getConfig().getInt("combat-teleport-lock.pvp-cooldown-seconds", 60)) * 1000L;
         pvpTagAttacker = getConfig().getBoolean("combat-teleport-lock.tag-attacker", true);
@@ -255,6 +290,53 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
             return String.valueOf((int) Math.rint(claimHomeDiscountPercent));
         }
         return String.format(Locale.US, "%.1f", claimHomeDiscountPercent);
+    }
+
+    private String formatMultiplier(double mult) {
+        if (Math.abs(mult - Math.rint(mult)) < 0.001) {
+            return String.valueOf((int) Math.rint(mult)) + "×";
+        }
+        return String.format(Locale.US, "%.2f", mult).replaceAll("0+$", "").replaceAll("\\.$", "") + "×";
+    }
+
+    private String friendlyWorldLabel(org.bukkit.World world) {
+        if (world == null) return "another dimension";
+        return switch (world.getEnvironment()) {
+            case NETHER -> "the Nether";
+            case THE_END -> "the End";
+            default -> world.getName();
+        };
+    }
+
+    private double resolveCrossDimensionMultiplier(Player player, Location homeLoc) {
+        if (!crossDimEnabled || homeLoc == null || homeLoc.getWorld() == null) {
+            return 1.0;
+        }
+        org.bukkit.World from = player.getWorld();
+        org.bukkit.World to = homeLoc.getWorld();
+        if (from.getName().equalsIgnoreCase(to.getName())) {
+            return 1.0;
+        }
+        String fromLower = from.getName().toLowerCase(Locale.ROOT);
+        if (crossDimExemptFromWorlds.contains(fromLower)) {
+            return 1.0;
+        }
+        Double override = crossDimWorldMultipliers.get(fromLower);
+        if (override != null) {
+            return Math.max(1.0, override);
+        }
+        return Math.max(1.0, crossDimEnvMultipliers.getOrDefault(from.getEnvironment(), 1.0));
+    }
+
+    private String buildHomeModifierTag(double dimMult, org.bukkit.World fromWorld, boolean discounted) {
+        List<String> parts = new ArrayList<>();
+        if (dimMult > 1.001) {
+            parts.add(formatMultiplier(dimMult) + " from " + friendlyWorldLabel(fromWorld));
+        }
+        if (discounted) {
+            parts.add(formatDiscountPct() + "% landowner discount");
+        }
+        return parts.isEmpty() ? "" : " (" + String.join(", ", parts) + ")";
     }
 
     private RankCostResult resolveCost(Player player, Object cmiUser) {
@@ -717,19 +799,22 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
 
         RankCostResult resolved = resolveCost(player, cmiUser);
         Location homeLoc = resolveHomeLocation(homes, homeArg);
+        double dimMult = resolveCrossDimensionMultiplier(player, homeLoc);
+        double scaledCost = Math.round(resolved.cost() * dimMult * 100.0) / 100.0;
         boolean discounted = qualifiesForClaimHomeDiscount(player, homeLoc);
-        double cost = discounted ? applyClaimDiscount(resolved.cost()) : resolved.cost();
+        double cost = discounted ? applyClaimDiscount(scaledCost) : scaledCost;
         if (cost <= 0.0) {
             return;
         }
 
-        String discountTag = discounted ? " (" + formatDiscountPct() + "% landowner discount)" : "";
+        String modifierTag = buildHomeModifierTag(dimMult, player.getWorld(), discounted);
         String formattedCost = MONEY_FMT.format(cost) + currencySymbol;
         if (!econ.has(player, cost)) {
             event.setCancelled(true);
             pending.remove(player.getUniqueId());
             player.sendMessage(ChatColor.RED + "Not enough money! Teleporting home costs "
                     + ChatColor.YELLOW + formattedCost + ChatColor.RED + " (" + resolved.rankLabel() + " rank"
+                    + (dimMult > 1.001 ? ", " + formatMultiplier(dimMult) + " from " + friendlyWorldLabel(player.getWorld()) : "")
                     + (discounted ? ", " + formatDiscountPct() + "% landowner discount" : "") + ").");
             return;
         }
@@ -749,10 +834,13 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
             }
             player.sendMessage(ChatColor.GOLD + "Charged " + ChatColor.YELLOW + formattedCost
                     + ChatColor.GOLD + " for " + ChatColor.YELLOW + "/home"
-                    + (discounted ? ChatColor.GREEN + discountTag : "") + ChatColor.GOLD + ".");
+                    + (modifierTag.isEmpty() ? "" : (dimMult > 1.001 ? ChatColor.LIGHT_PURPLE : ChatColor.GREEN) + modifierTag)
+                    + ChatColor.GOLD + ".");
+            String detailNote = resolved.rankLabel()
+                    + (dimMult > 1.001 ? " (" + formatMultiplier(dimMult) + " " + player.getWorld().getName() + ")" : "")
+                    + (discounted ? " (claim discount)" : "");
             recordActivityReport(player.getUniqueId(), player.getName(), "teleport", "fee",
-                    "Teleports", "/home", 1, -cost, cost, cost,
-                    resolved.rankLabel() + (discounted ? " (claim discount)" : ""));
+                    "Teleports", "/home", 1, -cost, cost, cost, detailNote);
             return;
         }
 
@@ -762,11 +850,12 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
         TextComponent prompt = new TextComponent(
                 ChatColor.GOLD + "This command cost is "
                 + ChatColor.YELLOW + formattedCost
-                + (discounted ? ChatColor.GREEN + discountTag : "")
+                + (modifierTag.isEmpty() ? "" : (dimMult > 1.001 ? ChatColor.LIGHT_PURPLE : ChatColor.GREEN) + modifierTag)
                 + ChatColor.GOLD + " repeat it or click here to confirm");
         prompt.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, rawMsg));
         prompt.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, new Text(
                 ChatColor.YELLOW + "Click to teleport home for " + formattedCost + " (" + resolved.rankLabel() + " rank"
+                + (dimMult > 1.001 ? ", " + formatMultiplier(dimMult) + " from " + friendlyWorldLabel(player.getWorld()) : "")
                 + (discounted ? ", " + formatDiscountPct() + "% landowner discount" : "") + ")")));
         player.spigot().sendMessage(prompt);
     }
@@ -851,6 +940,16 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
             sender.sendMessage(ChatColor.GREEN + "Landowner perk: " + ChatColor.GRAY + "Homes inside your own paid-up claim get "
                     + ChatColor.YELLOW + formatDiscountPct() + "% off" + ChatColor.GRAY + " /home.");
         }
+        if (crossDimEnabled) {
+            double netherM = crossDimEnvMultipliers.getOrDefault(org.bukkit.World.Environment.NETHER, 1.0);
+            double endM = crossDimEnvMultipliers.getOrDefault(org.bukkit.World.Environment.THE_END, 1.0);
+            double otherM = crossDimEnvMultipliers.getOrDefault(org.bukkit.World.Environment.NORMAL, 1.0);
+            sender.sendMessage(ChatColor.LIGHT_PURPLE + "Cross-dimension /home: " + ChatColor.GRAY
+                    + "Nether " + ChatColor.YELLOW + formatMultiplier(netherM)
+                    + ChatColor.GRAY + " · End " + ChatColor.YELLOW + formatMultiplier(endM)
+                    + ChatColor.GRAY + " · Other " + ChatColor.YELLOW + formatMultiplier(otherM)
+                    + ChatColor.GRAY + " (Lobby exempt).");
+        }
         if (tpCostEnabled) {
             sender.sendMessage(ChatColor.GRAY + "Player teleports (/tpa, /tpahere) cost the same base fee — paid by the requester when accepted.");
         }
@@ -861,11 +960,14 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
                 Object cmiUser = getCmiUser(player);
                 RankCostResult res = resolveCost(player, cmiUser);
                 Location homeLoc = resolveHomeLocation(getCmiHomes(cmiUser), "");
+                double dimMult = resolveCrossDimensionMultiplier(player, homeLoc);
+                double scaled = Math.round(res.cost() * dimMult * 100.0) / 100.0;
                 boolean discounted = qualifiesForClaimHomeDiscount(player, homeLoc);
-                double finalCost = discounted ? applyClaimDiscount(res.cost()) : res.cost();
+                double finalCost = discounted ? applyClaimDiscount(scaled) : scaled;
+                String modifierTag = buildHomeModifierTag(dimMult, player.getWorld(), discounted);
                 sender.sendMessage(ChatColor.AQUA + "Your current /home cost (" + res.rankLabel() + "): "
                         + ChatColor.YELLOW + MONEY_FMT.format(finalCost) + currencySymbol
-                        + (discounted ? ChatColor.GREEN + " (" + formatDiscountPct() + "% landowner discount active)" : ""));
+                        + (modifierTag.isEmpty() ? "" : (dimMult > 1.001 ? ChatColor.LIGHT_PURPLE : ChatColor.GREEN) + modifierTag));
             }
         }
         return true;
