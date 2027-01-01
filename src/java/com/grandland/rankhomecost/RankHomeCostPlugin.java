@@ -415,6 +415,9 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
                 return true;
             }
             list.remove(req);
+            recordActivityReport(requester.getUniqueId(), requester.getName(), "teleport", "fee",
+                    "Teleports", req.here() ? "/tpahere" : "/tpa", 1, -cost, cost, cost,
+                    res.rankLabel() + " teleport fee");
             requester.sendMessage(ChatColor.GOLD + "[Teleport] " + ChatColor.GRAY + "Charged "
                     + ChatColor.YELLOW + fmt + ChatColor.GRAY + " (" + res.rankLabel() + " rank).");
 
@@ -426,7 +429,11 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
                 if (last == null || last < acceptedAt) {
                     Economy e2 = getEconomy();
                     if (e2 != null) {
-                        e2.depositPlayer(Bukkit.getOfflinePlayer(payer), cost);
+                        org.bukkit.OfflinePlayer offPayer = Bukkit.getOfflinePlayer(payer);
+                        e2.depositPlayer(offPayer, cost);
+                        recordActivityReport(payer, offPayer.getName() != null ? offPayer.getName() : "Player",
+                                "teleport", "refund", "Teleports", req.here() ? "/tpahere" : "/tpa", 1, cost, cost, 0.0,
+                                "Failed teleport auto-refund");
                         Player p = Bukkit.getPlayer(payer);
                         if (p != null) {
                             p.sendMessage(ChatColor.GOLD + "[Teleport] " + ChatColor.GRAY
@@ -703,6 +710,9 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
             player.sendMessage(ChatColor.GOLD + "Charged " + ChatColor.YELLOW + formattedCost
                     + ChatColor.GOLD + " for " + ChatColor.YELLOW + "/home"
                     + (discounted ? ChatColor.GREEN + discountTag : "") + ChatColor.GOLD + ".");
+            recordActivityReport(player.getUniqueId(), player.getName(), "teleport", "fee",
+                    "Teleports", "/home", 1, -cost, cost, cost,
+                    resolved.rankLabel() + (discounted ? " (claim discount)" : ""));
             return;
         }
 
@@ -829,5 +839,27 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
             }
         }
         return List.of();
+    }
+
+    private boolean recordActivityReport(
+        UUID playerUuid, String playerName, String source, String action,
+        String actorName, String itemName, int quantity, double amountDelta,
+        double grossAmount, double taxAmount, String details
+    ) {
+        try {
+            org.bukkit.plugin.Plugin p = Bukkit.getPluginManager().getPlugin("GrandLandReports");
+            if (p == null || !p.isEnabled()) return false;
+            java.lang.reflect.Method m = p.getClass().getMethod(
+                "record",
+                UUID.class, String.class, String.class, String.class,
+                String.class, String.class, int.class, double.class,
+                double.class, double.class, String.class
+            );
+            Object res = m.invoke(null, playerUuid, playerName, source, action,
+                actorName, itemName, quantity, amountDelta, grossAmount, taxAmount, details);
+            return Boolean.TRUE.equals(res);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 }
