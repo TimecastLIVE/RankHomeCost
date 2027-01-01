@@ -147,7 +147,7 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
             }
         } else {
             crossDimEnvMultipliers.put(org.bukkit.World.Environment.NETHER, 2.0);
-            crossDimEnvMultipliers.put(org.bukkit.World.Environment.THE_END, 3.0);
+            crossDimEnvMultipliers.put(org.bukkit.World.Environment.THE_END, 2.0);
             crossDimEnvMultipliers.put(org.bukkit.World.Environment.NORMAL, 2.0);
         }
         crossDimWorldMultipliers.clear();
@@ -331,7 +331,7 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
     private String buildHomeModifierTag(double dimMult, org.bukkit.World fromWorld, boolean discounted) {
         List<String> parts = new ArrayList<>();
         if (dimMult > 1.001) {
-            parts.add(formatMultiplier(dimMult) + " from " + friendlyWorldLabel(fromWorld));
+            parts.add(formatMultiplier(dimMult) + " cross-dimension");
         }
         if (discounted) {
             parts.add(formatDiscountPct() + "% landowner discount");
@@ -814,7 +814,7 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
             pending.remove(player.getUniqueId());
             player.sendMessage(ChatColor.RED + "Not enough money! Teleporting home costs "
                     + ChatColor.YELLOW + formattedCost + ChatColor.RED + " (" + resolved.rankLabel() + " rank"
-                    + (dimMult > 1.001 ? ", " + formatMultiplier(dimMult) + " from " + friendlyWorldLabel(player.getWorld()) : "")
+                    + (dimMult > 1.001 ? ", " + formatMultiplier(dimMult) + " cross-dimension" : "")
                     + (discounted ? ", " + formatDiscountPct() + "% landowner discount" : "") + ").");
             return;
         }
@@ -855,7 +855,7 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
         prompt.setClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, rawMsg));
         prompt.setHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, new Text(
                 ChatColor.YELLOW + "Click to teleport home for " + formattedCost + " (" + resolved.rankLabel() + " rank"
-                + (dimMult > 1.001 ? ", " + formatMultiplier(dimMult) + " from " + friendlyWorldLabel(player.getWorld()) : "")
+                + (dimMult > 1.001 ? ", " + formatMultiplier(dimMult) + " cross-dimension" : "")
                 + (discounted ? ", " + formatDiscountPct() + "% landowner discount" : "") + ")")));
         player.spigot().sendMessage(prompt);
     }
@@ -941,14 +941,10 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
                     + ChatColor.YELLOW + formatDiscountPct() + "% off" + ChatColor.GRAY + " /home.");
         }
         if (crossDimEnabled) {
-            double netherM = crossDimEnvMultipliers.getOrDefault(org.bukkit.World.Environment.NETHER, 1.0);
-            double endM = crossDimEnvMultipliers.getOrDefault(org.bukkit.World.Environment.THE_END, 1.0);
-            double otherM = crossDimEnvMultipliers.getOrDefault(org.bukkit.World.Environment.NORMAL, 1.0);
-            sender.sendMessage(ChatColor.LIGHT_PURPLE + "Cross-dimension /home: " + ChatColor.GRAY
-                    + "Nether " + ChatColor.YELLOW + formatMultiplier(netherM)
-                    + ChatColor.GRAY + " · End " + ChatColor.YELLOW + formatMultiplier(endM)
-                    + ChatColor.GRAY + " · Other " + ChatColor.YELLOW + formatMultiplier(otherM)
-                    + ChatColor.GRAY + " (Lobby exempt).");
+            double otherM = crossDimEnvMultipliers.getOrDefault(org.bukkit.World.Environment.NORMAL, 2.0);
+            sender.sendMessage(ChatColor.LIGHT_PURPLE + "Cross-dimension /home: " + ChatColor.YELLOW
+                    + formatMultiplier(otherM) + ChatColor.GRAY
+                    + " when your /home is in a different dimension/world (Lobby exempt).");
         }
         if (tpCostEnabled) {
             sender.sendMessage(ChatColor.GRAY + "Player teleports (/tpa, /tpahere) cost the same base fee — paid by the requester when accepted.");

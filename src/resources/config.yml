@@ -46,7 +46,7 @@ cross-dimension-home:
   # Multiplier by the player's current world environment when home is in a different world
   environment-multipliers:
     NETHER: 2.0
-    THE_END: 3.0
+    THE_END: 2.0
     NORMAL: 2.0
   # Optional per-world-name overrides (highest priority, lowercase match)
   world-multipliers: {}
