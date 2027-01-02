@@ -8,7 +8,9 @@ import net.milkbowl.vault.economy.Economy;
 import net.milkbowl.vault.economy.EconomyResponse;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
+import org.bukkit.GameMode;
 import org.bukkit.Location;
+import org.bukkit.Particle;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
@@ -70,6 +72,10 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
     private boolean pvpTagAttacker = true;
     private boolean mobHitLockEnabled = true;
     private long mobHitLockMs = 15_000L;
+    private boolean teleportPoofEnabled = true;
+    private Particle teleportPoofParticle = Particle.CLOUD;
+    private int teleportPoofCount = 16;
+    private double teleportPoofMinDistSq = 9.0;
     private final Map<UUID, Long> pvpTaggedUntil = new ConcurrentHashMap<>();
     private final Map<UUID, Long> mobTaggedUntil = new ConcurrentHashMap<>();
 
@@ -164,6 +170,23 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
         pvpTagAttacker = getConfig().getBoolean("combat-teleport-lock.tag-attacker", true);
         mobHitLockEnabled = getConfig().getBoolean("combat-teleport-lock.mob-hit-enabled", true);
         mobHitLockMs = Math.max(0, getConfig().getInt("combat-teleport-lock.mob-hit-cooldown-seconds", 15)) * 1000L;
+        teleportPoofEnabled = getConfig().getBoolean("teleport-poof.enabled", true);
+        String pName = getConfig().getString("teleport-poof.particle", "POOF");
+        teleportPoofParticle = resolvePoofParticle(pName);
+        teleportPoofCount = Math.max(1, Math.min(60, getConfig().getInt("teleport-poof.count", 16)));
+        double minD = Math.max(0.5, getConfig().getDouble("teleport-poof.min-distance", 3.0));
+        teleportPoofMinDistSq = minD * minD;
+    }
+
+    private static Particle resolvePoofParticle(String preferred) {
+        for (String candidate : new String[]{preferred, "POOF", "EXPLOSION_NORMAL", "CLOUD"}) {
+            if (candidate == null || candidate.isBlank()) continue;
+            try {
+                return Particle.valueOf(candidate.trim().toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        return Particle.CLOUD;
     }
 
     private Economy getEconomy() {
@@ -860,19 +883,81 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
         player.spigot().sendMessage(prompt);
     }
 
+    private boolean isPlayerVanished(Player player) {
+        if (player.getGameMode() == GameMode.SPECTATOR) {
+            return true;
+        }
+        if (player.hasMetadata("vanished")) {
+            for (var mv : player.getMetadata("vanished")) {
+                if (mv.asBoolean()) return true;
+            }
+        }
+        Object cmiUser = getCmiUser(player);
+        if (cmiUser != null) {
+            try {
+                Object v = cmiUser.getClass().getMethod("isVanished").invoke(cmiUser);
+                if (Boolean.TRUE.equals(v)) return true;
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    private boolean isCmiTeleportHandlerInStack() {
+        for (StackTraceElement el : Thread.currentThread().getStackTrace()) {
+            if (el.getClassName().startsWith("com.Zrips.CMI.Modules.Teleportations.TeleportHandler")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void spawnPoofAt(Location loc) {
+        if (loc == null || loc.getWorld() == null) return;
+        loc.getWorld().spawnParticle(
+                teleportPoofParticle,
+                loc.getX(), loc.getY() + 0.9, loc.getZ(),
+                teleportPoofCount,
+                0.28, 0.45, 0.28,
+                0.03
+        );
+    }
+
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPlayerTeleport(PlayerTeleportEvent event) {
-        lastTeleportMs.put(event.getPlayer().getUniqueId(), System.currentTimeMillis());
+        Player player = event.getPlayer();
+        Location from = event.getFrom();
+        Location to = event.getTo();
+        PlayerTeleportEvent.TeleportCause cause = event.getCause();
+
+        if (teleportPoofEnabled && to != null
+                && cause != PlayerTeleportEvent.TeleportCause.DISMOUNT
+                && cause != PlayerTeleportEvent.TeleportCause.EXIT_BED
+                && cause != PlayerTeleportEvent.TeleportCause.SPECTATE
+                && !isPlayerVanished(player)) {
+            boolean farEnough = from.getWorld() == null
+                    || from.getWorld() != to.getWorld()
+                    || from.distanceSquared(to) >= teleportPoofMinDistSq;
+            if (farEnough && !isCmiTeleportHandlerInStack()) {
+                final Location depLoc = from.clone();
+                final Location arrLoc = to.clone();
+                spawnPoofAt(depLoc);
+                Bukkit.getScheduler().runTaskLater(this, () -> {
+                    if (player.isOnline() && !isPlayerVanished(player)) {
+                        spawnPoofAt(arrLoc);
+                    }
+                }, 1L);
+            }
+        }
+
+        lastTeleportMs.put(player.getUniqueId(), System.currentTimeMillis());
         if (!oneTimeBack) {
             return;
         }
-        PlayerTeleportEvent.TeleportCause cause = event.getCause();
         if (cause != PlayerTeleportEvent.TeleportCause.COMMAND
                 && cause != PlayerTeleportEvent.TeleportCause.PLUGIN) {
             return;
         }
-        Location from = event.getFrom();
-        Location to = event.getTo();
         if (to == null) {
             return;
         }
@@ -881,7 +966,6 @@ public final class RankHomeCostPlugin extends JavaPlugin implements Listener, Co
             return;
         }
 
-        Player player = event.getPlayer();
         UUID uuid = player.getUniqueId();
         Long suppressUntil = suppressBackArmUntil.get(uuid);
         if (suppressUntil != null && System.currentTimeMillis() <= suppressUntil) {

@@ -60,3 +60,11 @@ combat-teleport-lock:
   # Block teleport commands for 15 seconds after being hit by a mob (melee, projectile, or explosion)
   mob-hit-enabled: true
   mob-hit-cooldown-seconds: 15
+
+teleport-poof:
+  # Spawn a subtle poof particle cloud at departure and arrival on non-CMI plugin/item teleports
+  # (/quarry, /extract, Multiverse, pearls, chorus fruit — CMI teleports use ParticleEffects.yml; vanished & Spectator staff skipped)
+  enabled: true
+  particle: "POOF"
+  count: 16
+  min-distance: 3.0
